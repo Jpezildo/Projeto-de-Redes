@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from scapy.all import (
     sniff,
     wrpcap,
@@ -80,6 +81,8 @@ def extrair_cabecalhos(pacote) -> dict:
         "ip_dst": None,
         "campo_vida_nome": "TTL",
         "campo_vida_valor": None,
+        # Alias mantido para compatibilidade com os testes/consumidores antigos.
+        "ttl": None,
         "protocolo": "OUTRO",
         "sport": None,
         "dport": None,
@@ -93,12 +96,14 @@ def extrair_cabecalhos(pacote) -> dict:
         info["ip_dst"] = pacote[IP].dst
         info["campo_vida_nome"] = "TTL"
         info["campo_vida_valor"] = pacote[IP].ttl
+        info["ttl"] = pacote[IP].ttl
     elif pacote.haslayer(IPv6):
         info["versao_ip"] = "IPv6"
         info["ip_src"] = pacote[IPv6].src
         info["ip_dst"] = pacote[IPv6].dst
         info["campo_vida_nome"] = "Hop Limit"
         info["campo_vida_valor"] = pacote[IPv6].hlim
+        info["ttl"] = pacote[IPv6].hlim
 
     if pacote.haslayer(TCP):
         info["protocolo"] = "TCP"
@@ -138,14 +143,24 @@ def _decodificar_dns(pacote) -> dict:
         return {"servico": "DNS Query", "detalhe": detalhe}
 
     respostas = []
-    atual = dns.an
-    while atual and isinstance(atual, DNSRR):
+    # Scapy 2.8 expõe respostas como uma lista; versões anteriores usavam uma
+    # cadeia de payloads DNSRR. Aceitamos ambos os formatos.
+    campo_respostas = dns.an
+    if isinstance(campo_respostas, (list, tuple)):
+        registros = list(campo_respostas)
+    else:
+        registros = []
+        atual = campo_respostas
+        while atual and isinstance(atual, DNSRR):
+            registros.append(atual)
+            atual = atual.payload if isinstance(atual.payload, DNSRR) else None
+
+    for atual in registros:
         dado = atual.rdata
         if isinstance(dado, bytes):
             dado = dado.decode("utf-8", errors="replace").rstrip(".")
         tipo_rr = DNS_TIPOS.get(atual.type, str(atual.type))
         respostas.append(f"{dado} ({tipo_rr})")
-        atual = atual.payload if isinstance(atual.payload, DNSRR) else None
 
     if respostas:
         lista_resp = ", ".join(respostas)
@@ -334,6 +349,13 @@ def iniciar_sniffer(
     Executa captura ao vivo (ou leitura offline de .pcap) filtrando
     tráfego HTTP (TCP 80) com reconstrução de fluxo e consultas DNS (UDP 53).
     """
+    if not isinstance(qtd_pacotes, int) or not 1 <= qtd_pacotes <= 1000:
+        raise ValueError("qtd_pacotes deve estar entre 1 e 1000")
+    if not isinstance(timeout, int) or not 1 <= timeout <= 300:
+        raise ValueError("timeout deve estar entre 1 e 300 segundos")
+    if arquivo_pcap and not Path(arquivo_pcap).is_file():
+        raise FileNotFoundError(f"arquivo PCAP não encontrado: {arquivo_pcap}")
+
     if isinstance(interface, tuple):
         interface = interface[0]
 

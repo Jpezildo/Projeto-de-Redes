@@ -33,7 +33,7 @@
 - [ ] Criar uma matriz de testes.
 - [ ] Registrar data, responsável e resultado.
 - [ ] Adicionar captura de pacotes ARP reduzida.
-=======
+### ISSUE #01 — Estruturar o repositório
 **Objetivo:** Deixar um ponto de partida único para o grupo, com código, documentação, dependências e evidências organizados.
 
 **Passo a passo**

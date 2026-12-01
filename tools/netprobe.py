@@ -1,394 +1,369 @@
+"""Inventário ativo limitado e captura HTTP/DNS para laboratório autorizado.
+
+O inventário é deliberadamente pequeno: no máximo 16 endereços, 256 portas por
+host e 30 segundos no total. A demonstração HTTP/DNS pode ser executada sem ele.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ipaddress
 import os
 import re
-import sys
-import ctypes
-import socket
-import logging
-import ipaddress
+import shutil
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
 
-# Garante que a pasta raiz (Projeto-de-Redes) esteja no sys.path antes de importar 'src'
-RAIZ_PROJETO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if RAIZ_PROJETO not in sys.path:
-    sys.path.insert(0, RAIZ_PROJETO)
+# Permite tanto ``python tools/netprobe.py`` quanto ``python -m tools.netprobe``.
+RAIZ_PROJETO = Path(__file__).resolve().parents[1]
+if str(RAIZ_PROJETO) not in sys.path:
+    sys.path.insert(0, str(RAIZ_PROJETO))
 
-from scapy.all import IP, ICMP, TCP, Ether, ARP, sr, srp, send, conf, get_if_hwaddr
-=======
-from scapy.all import IP, ICMP, TCP, Ether, ARP, conf, sr1, srp
-
+from scapy.all import ARP, ICMP, IP, TCP, Ether, conf, get_if_hwaddr, send, sr, srp
 from tabulate import tabulate
 
 from src.sniffer import iniciar_sniffer, listar_interfaces
 
-logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
+MAX_ENDERECOS = 16
+MAX_PORTAS = 256
+PRAZO_GLOBAL_SEGUNDOS = 30.0
+TIMEOUT_MAXIMO_SEGUNDOS = 5.0
+
+
+class LimiteOperacaoAtingido(RuntimeError):
+    """Indica cancelamento, prazo global ou outro limite operacional."""
+
+
+@dataclass(frozen=True)
+class ConfiguracaoInventario:
+    rede: ipaddress.IPv4Network
+    timeout: float
+    porta_inicial: int
+    porta_final: int
+    mostrar_offline: bool = False
+
+    @property
+    def hosts(self) -> list[str]:
+        return [str(ip) for ip in self.rede.hosts()]
+
+
+class ControleExecucao:
+    """Prazo monotônico e sinal cooperativo de cancelamento."""
+
+    def __init__(self, prazo_segundos: float = PRAZO_GLOBAL_SEGUNDOS):
+        self.inicio = time.monotonic()
+        self.fim = self.inicio + prazo_segundos
+        self.cancelado = threading.Event()
+
+    def restante(self) -> float:
+        return max(0.0, self.fim - time.monotonic())
+
+    def verificar(self) -> None:
+        if self.cancelado.is_set():
+            raise LimiteOperacaoAtingido("operação cancelada")
+        if self.restante() <= 0:
+            raise LimiteOperacaoAtingido(
+                f"prazo global de {PRAZO_GLOBAL_SEGUNDOS:.0f} segundos atingido"
+            )
+
+    def limitar_timeout(self, solicitado: float) -> float:
+        self.verificar()
+        return max(0.01, min(solicitado, self.restante()))
+
+
+def validar_configuracao(
+    rede_texto: str,
+    timeout_texto: str,
+    porta_inicial_texto: str,
+    porta_final_texto: str,
+    mostrar_offline: bool = False,
+) -> ConfiguracaoInventario:
+    """Valida tudo antes que qualquer pacote seja enviado."""
+    try:
+        rede = ipaddress.ip_network(rede_texto, strict=False)
+    except ValueError as erro:
+        raise ValueError(f"rede inválida: {erro}") from erro
+    if not isinstance(rede, ipaddress.IPv4Network):
+        raise ValueError("somente redes IPv4 são aceitas")
+
+    quantidade = sum(1 for _ in rede.hosts())
+    if quantidade == 0:
+        raise ValueError("a rede não contém endereços utilizáveis")
+    if quantidade > MAX_ENDERECOS:
+        raise ValueError(
+            f"escopo recusado: {quantidade} endereços; limite obrigatório: {MAX_ENDERECOS}"
+        )
+
+    try:
+        timeout = float(timeout_texto)
+        porta_inicial = int(porta_inicial_texto)
+        porta_final = int(porta_final_texto)
+    except ValueError as erro:
+        raise ValueError("timeout e portas devem ser numéricos") from erro
+    if not 0 < timeout <= TIMEOUT_MAXIMO_SEGUNDOS:
+        raise ValueError(
+            f"timeout deve ser maior que zero e no máximo {TIMEOUT_MAXIMO_SEGUNDOS:g} segundos"
+        )
+    if not 1 <= porta_inicial <= porta_final <= 65535:
+        raise ValueError("faixa de portas deve estar entre 1 e 65535 e em ordem crescente")
+    quantidade_portas = porta_final - porta_inicial + 1
+    if quantidade_portas > MAX_PORTAS:
+        raise ValueError(
+            f"faixa recusada: {quantidade_portas} portas; limite obrigatório: {MAX_PORTAS}"
+        )
+    return ConfiguracaoInventario(
+        rede, timeout, porta_inicial, porta_final, mostrar_offline
+    )
 
 
 def verificar_privilegios() -> bool:
-    """Verifica se o processo possui privilégios de Administrador (Windows) ou Root (Linux/macOS)."""
     if sys.platform.startswith("win"):
         try:
             return bool(ctypes.windll.shell32.IsUserAnAdmin())
         except Exception:
             return False
-    return os.geteuid() == 0
+    return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 def obter_ip_e_mac_locais() -> tuple[str | None, str | None]:
-    """Descobre o IPv4 ativo e o endereço MAC da interface local."""
-    ip_local = None
-    mac_local = None
+    """Obtém dados da rota local sem enviar uma sonda de aplicação."""
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            ip_local = s.getsockname()[0]
+        interface, ip_local, _ = conf.route.route("192.0.2.1")
+        ip_local = ip_local if ip_local and ip_local != "0.0.0.0" else None
     except Exception:
-        pass
-
+        interface, ip_local = conf.iface, None
     try:
-
-        mac = get_if_hwaddr(conf.iface)
-        if mac and mac != "00:00:00:00:00:00":
-            mac_local = mac.lower()
+        mac = get_if_hwaddr(interface)
+        mac_local = mac.lower() if mac and mac != "00:00:00:00:00:00" else None
     except Exception:
-        pass
-
+        mac_local = None
     return ip_local, mac_local
 
 
-def varredura_icmp_lote(hosts: list[str], timeout: float) -> set[str]:
-    """Envia pacotes ICMP Echo Request em lote único via sr()."""
-    respondidos = set()
-    try:
-        pacotes = [IP(dst=ip) / ICMP() for ip in hosts]
-        respostas, _ = sr(pacotes, timeout=timeout, inter=0.002, verbose=0)
-        for _, recebido in respostas:
-            if recebido.haslayer(ICMP) and recebido.getlayer(ICMP).type == 0:
-                respondidos.add(recebido[IP].src)
-    except Exception:
-        pass
-    return respondidos
+def varredura_icmp_lote(
+    hosts: list[str], timeout: float, controle: ControleExecucao
+) -> set[str]:
+    controle.verificar()
+    respostas, _ = sr(
+        [IP(dst=ip) / ICMP() for ip in hosts],
+        timeout=controle.limitar_timeout(timeout),
+        inter=0.002,
+        verbose=0,
+    )
+    controle.verificar()
+    return {
+        recebido[IP].src
+        for _, recebido in respostas
+        if recebido.haslayer(IP)
+        and recebido.haslayer(ICMP)
+        and recebido[ICMP].type == 0
+    }
 
 
-def varredura_arp_lote(rede_str: str, timeout: float) -> dict[str, str]:
-    """Envia ARP broadcast para toda a sub-rede de uma única vez."""
-    mapa_ip_mac = {}
-    try:
-        pacote = Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=rede_str)
-        respostas, _ = srp(pacote, timeout=timeout, verbose=0)
-=======
-        interface, _, _ = conf.route.route(ip)
-        pacote = Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=ip)
-        respostas, _ = srp(pacote, iface=interface, timeout=timeout, verbose=0)
-
-        for _, pacote_recebido in respostas:
-            if pacote_recebido.psrc and pacote_recebido.hwsrc:
-                mapa_ip_mac[pacote_recebido.psrc] = pacote_recebido.hwsrc.lower()
-    except Exception:
-        pass
-
-    return mapa_ip_mac
+def varredura_arp_lote(
+    rede: ipaddress.IPv4Network, timeout: float, controle: ControleExecucao
+) -> dict[str, str]:
+    controle.verificar()
+    respostas, _ = srp(
+        Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=str(rede)),
+        timeout=controle.limitar_timeout(timeout),
+        verbose=0,
+    )
+    controle.verificar()
+    return {
+        recebido.psrc: recebido.hwsrc.lower()
+        for _, recebido in respostas
+        if recebido.psrc and recebido.hwsrc
+    }
 
 
 def consultar_cache_arp_so(ip: str) -> str | None:
-    """Fallback que consulta a tabela ARP local do sistema operacional."""
-=======
-    return None
+    """Consulta apenas o MAC de um host já confirmado por ICMP.
 
-
-def consultar_cache_arp(ip):
-
+    Uma entrada em cache nunca é usada, isoladamente, para afirmar que o host
+    está online.
+    """
+    if sys.platform.startswith("win"):
+        executavel = shutil.which("arp")
+        comando = [executavel, "-a", ip] if executavel else None
+    else:
+        executavel = shutil.which("ip")
+        comando = [executavel, "neigh", "show", ip] if executavel else None
+    if not comando:
+        return None
     try:
-        if sys.platform.startswith("win"):
-            comando = ["C:\\Windows\\System32\\arp.exe", "-a", ip]
-            resultado = subprocess.check_output(comando, text=True, errors="ignore")
-            match = re.search(r"([0-9a-fA-F]{2}[:-]){5}([0-9a-fA-F]{2})", resultado)
-            if match:
-                return match.group(0).replace("-", ":").lower()
-        else:
-            comando = ["ip", "neigh", "show", ip]
-            resultado = subprocess.check_output(comando, text=True, errors="ignore")
-            match = re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", resultado)
-            if match:
-                return match.group(0).lower()
-    except Exception:
-        pass
-    return None
+        resultado = subprocess.run(
+            comando, capture_output=True, text=True, timeout=2, check=False
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    padrao = rf"\b{re.escape(ip)}\b[^\r\n]*?(([0-9a-fA-F]{{2}}[:-]){{5}}[0-9a-fA-F]{{2}})"
+    correspondencia = re.search(padrao, resultado)
+    return correspondencia.group(1).replace("-", ":").lower() if correspondencia else None
 
 
-def varredura_portas_syn_lote(ip: str, porta_ini: int, porta_fim: int, timeout: float) -> list[int]:
-    """Executa TCP SYN Scan (Half-Open) em lote único para toda a faixa de portas."""
-    abertas = []
-    try:
-        portas = list(range(porta_ini, porta_fim + 1))
-        pacotes = IP(dst=ip) / TCP(dport=portas, flags="S")
-        respostas, _ = sr(pacotes, timeout=timeout, inter=0.001, verbose=0)
-
-        for _, recebido in respostas:
-            if recebido.haslayer(TCP) and recebido.getlayer(TCP).flags == 0x12:
-                porta_aberta = recebido.getlayer(TCP).sport
-                abertas.append(porta_aberta)
-                send(IP(dst=ip) / TCP(dport=porta_aberta, flags="R"), verbose=0)
-    except Exception:
-        pass
-    return sorted(set(abertas))
-
-
-def varredura_porta_local(ip: str, porta: int, timeout: float) -> int | None:
-    """Verifica uma porta TCP no próprio host via socket TCP Connect."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(timeout)
-            if s.connect_ex((ip, porta)) == 0:
-                return porta
-    except Exception:
-        pass
-    return None
+def varredura_portas_syn_lote(
+    ip: str,
+    porta_inicial: int,
+    porta_final: int,
+    timeout: float,
+    controle: ControleExecucao,
+) -> list[int]:
+    controle.verificar()
+    portas = list(range(porta_inicial, porta_final + 1))
+    respostas, _ = sr(
+        IP(dst=ip) / TCP(dport=portas, flags="S"),
+        timeout=controle.limitar_timeout(timeout),
+        inter=0.001,
+        verbose=0,
+    )
+    abertas = sorted(
+        {
+            int(recebido[TCP].sport)
+            for _, recebido in respostas
+            if recebido.haslayer(TCP) and int(recebido[TCP].flags) & 0x12 == 0x12
+        }
+    )
+    for porta in abertas:
+        controle.verificar()
+        send(IP(dst=ip) / TCP(dport=porta, flags="R"), verbose=0)
+    return abertas
 
 
-def varredura_portas_locais(ip: str, porta_ini: int, porta_fim: int) -> list[int]:
-    """Varre portas TCP no próprio host utilizando sockets nativos."""
-    abertas = []
-    with ThreadPoolExecutor(max_workers=60) as executor:
-        tarefas = [
-            executor.submit(varredura_porta_local, ip, p, 0.15)
-            for p in range(porta_ini, porta_fim + 1)
-        ]
-        for t in tarefas:
-            res = t.result()
-            if res:
-                abertas.append(res)
-    return sorted(abertas)
+def executar_inventario(
+    configuracao: ConfiguracaoInventario | None = None,
+    controle: ControleExecucao | None = None,
+) -> list[list[object]]:
+    """Executa inventário limitado e retorna as linhas mostradas na tabela."""
+    if configuracao is None:
+        try:
+            configuracao = validar_configuracao(
+                input("[?] Rede IPv4 autorizada (máximo 16 endereços; ex.: 192.0.2.0/28): ").strip(),
+                input("[?] Timeout Ping/ARP em segundos [0.5]: ").strip() or "0.5",
+                input("[?] Porta inicial [80]: ").strip() or "80",
+                input("[?] Porta final [80]: ").strip() or "80",
+                input("[?] Exibir endereços sem resposta? (s/N): ").strip().lower() == "s",
+            )
+        except ValueError as erro:
+            print(f"[!] Entrada recusada antes de iniciar a rede: {erro}")
+            return []
 
-
-def executar_inventario() -> None:
-    """Executa o fluxo completo de descoberta de dispositivos e varredura de portas."""
+    controle = controle or ControleExecucao()
     ip_local, mac_local = obter_ip_e_mac_locais()
-    rede_sugerida = "192.168.1.0/24"
-    if ip_local:
-        partes = ip_local.split(".")
-        if len(partes) == 4:
-            rede_sugerida = f"{partes[0]}.{partes[1]}.{partes[2]}.0/24"
-
+    hosts = configuracao.hosts
+    print(
+        f"[*] Inventário autorizado: {len(hosts)} endereço(s), "
+        f"{configuracao.porta_final - configuracao.porta_inicial + 1} porta(s), "
+        f"prazo global {PRAZO_GLOBAL_SEGUNDOS:.0f}s."
+    )
     try:
-        entrada_rede = (
-            input(f"[?] Digite a rede (Ex: {rede_sugerida}) [Padrão: {rede_sugerida}]: ").strip()
-            or rede_sugerida
+        controle.verificar()
+        icmp = varredura_icmp_lote(hosts, configuracao.timeout, controle)
+        arp = varredura_arp_lote(configuracao.rede, configuracao.timeout, controle)
+        ativos: list[dict[str, str]] = []
+        offline: list[str] = []
+        for ip in hosts:
+            controle.verificar()
+            if ip == ip_local:
+                dispositivo = {"ip": ip, "mac": mac_local or arp.get(ip) or "Interface local", "status": "Online (host local)"}
+            elif ip in icmp:
+                dispositivo = {"ip": ip, "mac": arp.get(ip) or consultar_cache_arp_so(ip) or "Desconhecido", "status": "Online (ICMP)"}
+            elif ip in arp:
+                dispositivo = {"ip": ip, "mac": arp[ip], "status": "Online (ARP)"}
+            else:
+                dispositivo = None
+                offline.append(ip)
+            if dispositivo:
+                ativos.append(dispositivo)
+            print(f"    {ip}: {dispositivo['status'] if dispositivo else 'Sem resposta'}")
+
+        linhas: list[list[object]] = []
+        for dispositivo in ativos:
+            portas = varredura_portas_syn_lote(
+                dispositivo["ip"],
+                configuracao.porta_inicial,
+                configuracao.porta_final,
+                min(configuracao.timeout, 0.8),
+                controle,
+            )
+            linhas.append([
+                dispositivo["ip"], dispositivo["mac"], dispositivo["status"],
+                ", ".join(map(str, portas)) or "Nenhuma detectada",
+            ])
+        if configuracao.mostrar_offline:
+            linhas.extend([[ip, "-", "Sem resposta", "-"] for ip in offline])
+        # ``github`` usa apenas caracteres ASCII e funciona também em consoles
+        # Windows antigos cuja página de código não representa box drawing.
+        print(tabulate(linhas, headers=["IP", "MAC", "Status", "Portas"], tablefmt="github"))
+        print(f"[*] Inventário concluído em {time.monotonic() - controle.inicio:.1f}s.")
+        return linhas
+    except LimiteOperacaoAtingido as erro:
+        controle.cancelado.set()
+        print(f"[!] Inventário interrompido com segurança: {erro}.")
+        return []
+    except KeyboardInterrupt:
+        controle.cancelado.set()
+        print("\n[!] Inventário cancelado pelo usuário; operações pendentes foram interrompidas.")
+        return []
+    except Exception as erro:
+        controle.cancelado.set()
+        print(
+            f"[!] Inventário interrompido por falha local: {erro}. "
+            "Execute diagnostico.py e verifique Npcap/libpcap e permissões."
         )
-        rede = ipaddress.ip_network(entrada_rede, strict=False)
-
-        timeout_ping = float(
-            input("[?] Timeout de captura Ping/ARP (seg) [Padrão: 1.0]: ").strip() or "1.0"
-        )
-        porta_ini = int(input("[?] Porta Inicial [Padrão: 20]: ").strip() or "20")
-        porta_fim = int(input("[?] Porta Final [Padrão: 100]: ").strip() or "100")
-        mostrar_offline = (
-            input("[?] Exibir também IPs offline na tabela? (s/N) [Padrão: N]: ").strip().lower()
-            == "s"
-        )
-
-
-        if porta_ini < 1 or porta_fim > 65535 or porta_ini > porta_fim:
-            raise ValueError("Faixa de portas inválida.")
-    except ValueError as err:
-        print(f"\n[!] Erro de entrada: {err}. Operação cancelada.")
-        return
-
-    print(f"\n[*] Iniciando inventário na rede {rede}...")
-    hosts_rede = [str(ip) for ip in rede.hosts()]
-
-    print("[*] Passo 1: Disparando pacotes ICMP (Ping Sweep)...")
-    ips_respondidos_icmp = varredura_icmp_lote(hosts_rede, timeout_ping)
-
-    print("[*] Passo 2: Disparando sonda ARP em lote para contorno de firewall e vínculo IP/MAC...")
-    
-    mapa_mac = varredura_arp_lote(str(rede), timeout_ping)
-
-    dispositivos_ativos = []
-    dispositivos_offline = []
-
-    for ip_str in hosts_rede:
-        mac_address = mapa_mac.get(ip_str) or consultar_cache_arp_so(ip_str)
-
-        if ip_str == ip_local:
-            dispositivos_ativos.append(
-                {
-                    "ip": ip_str,
-                    "mac": mac_local or mac_address or "Interface Local",
-                    "status": "Online (Host Local)",
-                }
-            )
-        elif ip_str in ips_respondidos_icmp:
-            dispositivos_ativos.append(
-                {
-                    "ip": ip_str,
-                    "mac": mac_address or "Desconhecido (Roteado)",
-                    "status": "Online (ICMP)",
-                }
-            )
-        elif mac_address:
-            dispositivos_ativos.append(
-                {
-                    "ip": ip_str,
-                    "mac": mac_address,
-                    "status": "Online (ARP)",
-                }
-            )
-        else:
-            dispositivos_offline.append(
-                {
-                    "ip": ip_str,
-                    "mac": "-",
-                    "status": "Sem resposta",
-                }
-            )
-=======
-    if porta_ini > porta_fim:
-        print("\n[!] Erro: A porta inicial deve ser menor ou igual à porta final.")
-        sys.exit(1)
-
-    print(f"\n[*] Iniciando captura na rede {rede}...")
-    
-    dispositivos_ativos = [] 
-    ips_respondidos_icmp = set()
-
-    print("[*] Passo 1: Disparando pacotes ICMP e capturando respostas...")
-    with ThreadPoolExecutor(max_workers=50) as executor:
-        tarefas = [executor.submit(varredura_icmp, str(ip), timeout_ping) for ip in rede.hosts()]
-        for tarefa in tarefas:
-            resultado = tarefa.result()
-            if resultado:
-                ips_respondidos_icmp.add(resultado)
-
-    print("[*] Passo 2: Disparando pacotes ARP para contorno de firewall e vinculação MAC...")
-    for ip in rede.hosts():
-        ip_str = str(ip)
-        mac_address = sonda_arp(ip_str, timeout_ping)
-        
-        if ip_str in ips_respondidos_icmp:
-            mac_address = mac_address or consultar_cache_arp(ip_str)
-            dispositivos_ativos.append({"ip": ip_str, "mac": mac_address or "Desconhecido", "status": "Online (ICMP)"})
-        elif mac_address:
-            dispositivos_ativos.append({"ip": ip_str, "mac": mac_address, "status": "Online (ARP)"})
-        else:
-            print(f"{ip_str} | Offline (sem resposta)", flush=True)
-            continue
-
-        dispositivo = dispositivos_ativos[-1]
-        print(f"{ip_str} | {dispositivo['status']} | MAC: {dispositivo['mac']}", flush=True)
-
-
-    print(
-        f"[*] Passo 3: Varrendo portas TCP ({porta_ini} a {porta_fim}) "
-        f"em {len(dispositivos_ativos)} dispositivo(s) ativo(s)..."
-    )
-    tabela_final = []
-
-    for disp in dispositivos_ativos:
-        if disp["ip"] == ip_local:
-            portas_abertas = varredura_portas_locais(disp["ip"], porta_ini, porta_fim)
-        else:
-            portas_abertas = varredura_portas_syn_lote(disp["ip"], porta_ini, porta_fim, 0.8)
-
-        str_portas = ", ".join(map(str, portas_abertas)) if portas_abertas else "Nenhuma detectada"
-        tabela_final.append([disp["ip"], disp["mac"], disp["status"], str_portas])
-
-    if mostrar_offline:
-        for disp in dispositivos_offline:
-            tabela_final.append([disp["ip"], disp["mac"], disp["status"], "-"])
-
-    print("\n" + "=" * 78)
-    print(
-        f" INVENTÁRIO DE REDE CONCLUÍDO ({len(dispositivos_ativos)} Online / {len(dispositivos_offline)} Sem resposta)"
-    )
-    print("=" * 78)
-    cabecalhos = ["IP", "Endereço MAC", "Status do Dispositivo", f"Portas ({porta_ini}-{porta_fim})"]
-    print(tabulate(tabela_final, headers=cabecalhos, tablefmt="fancy_grid"))
-    print("=" * 78)
+        return []
 
 
 def executar_modulo_sniffer() -> None:
-    """Configura e inicia a captura de tráfego HTTP e DNS."""
-    ip_local, _ = obter_ip_e_mac_locais()
     interfaces = listar_interfaces()
-    indice_wifi_padrao = None
-
-    if interfaces:
-        print("\n[*] Interfaces de rede detectadas:")
-        for idx, item in enumerate(interfaces):
-            descricao = item[1] if isinstance(item, tuple) else str(item)
-            marcador = ""
-            if ip_local and ip_local in descricao:
-                indice_wifi_padrao = idx
-                marcador = "  <-- [DETECTADA COMO ATIVA]"
-            print(f"    [{idx}] {descricao}{marcador}")
-
-    texto_padrao = f"Padrão: {indice_wifi_padrao}" if indice_wifi_padrao is not None else "Enter para padrão"
-    escolha_iface = input(
-        f"\n[?] Digite o índice da interface [{texto_padrao}]: "
-    ).strip()
-
-    item_escolhido = None
-    if escolha_iface.isdigit() and int(escolha_iface) < len(interfaces):
-        item_escolhido = interfaces[int(escolha_iface)]
-    elif not escolha_iface and indice_wifi_padrao is not None:
-        item_escolhido = interfaces[indice_wifi_padrao]
-    elif escolha_iface:
-        item_escolhido = escolha_iface
-
-    interface_selecionada = item_escolhido[0] if isinstance(item_escolhido, tuple) else item_escolhido
-
+    for indice, (_, descricao) in enumerate(interfaces):
+        print(f"  [{indice}] {descricao}")
+    escolha = input("[?] Índice da interface (Enter usa o padrão do sistema): ").strip()
+    interface = None
+    if escolha:
+        if not escolha.isdigit() or int(escolha) >= len(interfaces):
+            print("[!] Interface inválida; captura cancelada.")
+            return
+        interface = interfaces[int(escolha)][0]
     try:
-        qtd = int(input("[?] Quantidade máxima de pacotes HTTP/DNS [Padrão: 20]: ").strip() or "20")
-        tempo = int(input("[?] Timeout máximo da captura em segundos [Padrão: 30]: ").strip() or "30")
+        quantidade = int(input("[?] Máximo de pacotes [20]: ").strip() or "20")
+        duracao = int(input("[?] Duração máxima em segundos [30]: ").strip() or "30")
+        if not 1 <= quantidade <= 1000 or not 1 <= duracao <= 300:
+            raise ValueError
     except ValueError:
-        print("[!] Valores inválidos. Usando padrões (20 pacotes / 30s).")
-        qtd, tempo = 20, 30
-
-    print("\n" + "=" * 78)
-    print(" CAPTURA E INSPEÇÃO DE TRÁFEGO DE APLICAÇÃO (HTTP / DNS)")
-    print("=" * 78)
-    iniciar_sniffer(interface=interface_selecionada, qtd_pacotes=qtd, timeout=tempo)
-    print("=" * 78)
-
-
-def main() -> None:
-    print("=" * 78)
-    print(" NETPROBE WI-FI - INVENTÁRIO DE REDE E INSPEÇÃO DE PACOTES (HTTP/DNS)")
-    print("=" * 78)
-
-    if not verificar_privilegios():
+        print("[!] Use 1–1000 pacotes e 1–300 segundos; captura cancelada.")
+        return
+    try:
+        iniciar_sniffer(interface=interface, qtd_pacotes=quantidade, timeout=duracao)
+    except KeyboardInterrupt:
+        print("\n[!] Captura cancelada pelo usuário.")
+    except Exception as erro:
         print(
-            "[!] AVISO: Privilégios de Administrador/Root não detectados.\n"
-            "    Raw sockets (ICMP/ARP/Sniffing) podem falhar ou retornar resultados vazios.\n"
-            "    Execute como Administrador (Windows) ou com 'sudo' (Linux/macOS).\n"
+            f"[!] Captura indisponível: {erro}. "
+            "Execute diagnostico.py e verifique Npcap/libpcap, interface e permissões."
         )
 
-    print("Selecione o modo de operação:")
-    print("  [1] Inventário de Dispositivos e Portas (ICMP + ARP + TCP SYN)")
-    print("  [2] Sniffer e Inspeção de Tráfego (HTTP porta 80 / DNS porta 53)")
-    print("  [3] Execução Completa (Inventário seguido de Sniffer)")
 
-    opcao = input("\n[?] Opção [Padrão: 1]: ").strip() or "1"
-
+def main() -> int:
+    print("NETPROBE — use somente em rede pequena, conhecida e autorizada")
+    print("  [1] Inventário limitado (máx. 16 endereços / 30s)")
+    print("  [2] Captura HTTP TCP/80 e DNS UDP/53")
+    opcao = input("[?] Opção: ").strip()
     if opcao == "1":
+        if not verificar_privilegios():
+            print("[!] Raw sockets podem exigir Administrador/root; nenhuma permissão será alterada.")
         executar_inventario()
-    elif opcao == "2":
+        return 0
+    if opcao == "2":
         executar_modulo_sniffer()
-    elif opcao == "3":
-        executar_inventario()
-        executar_modulo_sniffer()
-    else:
-        print("[!] Opção inválida.")
-        sys.exit(1)
+        return 0
+    print("[!] Opção inválida. A demonstração HTTP/DNS não depende do inventário.")
+    return 2
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\n[!] Execução interrompida pelo usuário.")
-        sys.exit(0)
-    except Exception as e:
-        print(f"\n[!] Erro fatal evitado. Causa: {e}")
-        sys.exit(1)
+    raise SystemExit(main())

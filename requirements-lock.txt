@@ -1,0 +1,17 @@
+# Conjunto completo validado com CPython 3.11.7 no Windows.
+# Atualize somente após instalar em ambiente limpo, executar pip check e os testes.
+blinker==1.9.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+click==8.5.1
+dnslib==0.9.26
+Flask==3.1.3
+idna==3.20
+itsdangerous==2.2.0
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+requests==2.34.2
+scapy==2.8.0
+tabulate==0.10.0
+urllib3==2.8.0
+Werkzeug==3.1.9

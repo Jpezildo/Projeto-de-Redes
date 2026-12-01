@@ -1,27 +1,16 @@
-from http.server import BaseHTTPRequestHandler, HTTPServer
+"""Entrada de demonstração do servidor HTTP canônico de ``src``."""
 
+from pathlib import Path
+import sys
 
-class LabHTTPHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        corpo = f"<h1>Laboratorio Redes - demo.lab</h1><p>Rota: {self.path}</p>".encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(corpo)))
-        self.end_headers()
-        self.wfile.write(corpo)
+RAIZ = Path(__file__).resolve().parents[1]
+if str(RAIZ) not in sys.path:
+    sys.path.insert(0, str(RAIZ))
 
-    def do_POST(self):
-        tamanho = int(self.headers.get("Content-Length", 0))
-        dados_recebidos = self.rfile.read(tamanho).decode("utf-8", errors="replace")
-        resposta = f'{{"status": "ok", "rota": "{self.path}", "echo": "{dados_recebidos}"}}'.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(resposta)))
-        self.end_headers()
-        self.wfile.write(resposta)
+from src.server_http import main
 
 
 if __name__ == "__main__":
-    servidor = HTTPServer(("0.0.0.0", 80), LabHTTPHandler)
-    print("[*] Servidor HTTP ativo em TCP/80 (rotas GET / e POST /echo)...")
-    servidor.serve_forever()
+    # O wrapper conserva o comando histórico, mas usa a implementação Flask
+    # testada. TCP/80 pode exigir privilégios no sistema operacional.
+    main(["--host", "0.0.0.0", "--port", "80", *sys.argv[1:]])
